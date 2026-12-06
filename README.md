@@ -614,6 +614,46 @@ CPU** in that dialog. Two causes, both on the GPU side:
 small or busy card — `large-v3-turbo` is chosen for CPU precisely because it
 keeps pace with a conversation there.
 
+## Running the checks on Linux (no audio, no GPU)
+
+The app itself (`python -m callcribe`) is Windows-only, but `selftest.py` is
+not. It pushes synthetic audio through the resampler and the VAD, exercises the
+hallucination filter, the message catalog, settings and model switching, and
+drives the recognition thread with a stub in place of `faster-whisper`. It needs
+no sound device, no GPU and no network. It was run on Ubuntu 24.04 with
+Python 3.12 and 3.13; 3.12 is the recommended version.
+
+Minimal install, which is enough for the self-test:
+
+```bash
+python3 -m venv .venv && . .venv/bin/activate
+pip install numpy webrtcvad-wheels soxr
+python selftest.py
+```
+
+Full install (adds `faster-whisper`; `requirements.txt` installs
+`PyAudioWPatch` on Windows only):
+
+```bash
+pip install -r requirements.txt
+python selftest.py
+```
+
+What is skipped, with a warning rather than a failure:
+
+- audio capture, in the **Audio devices** and **Two sources at once** sections:
+  it uses WASAPI loopback, which exists only on Windows;
+- real process crashes: they are checked on Windows only;
+- the Tkinter window check, when Tkinter or a display is missing;
+- CUDA, when there is no NVIDIA GPU;
+- loading a real model: `--load-model` downloads one and needs the network, so
+  do not pass it offline.
+
+Known issue: with the full install on a machine that has no CUDA GPU, one check
+in the device-selection section ("with the libraries in place, `auto` picks the
+GPU") currently fails, because it asks the real CTranslate2 which compute types
+the GPU supports. The minimal install does not hit it.
+
 ## Roadmap (v2+)
 
 - Term normalization with a small local LLM (LM Studio / `llama-server`) as
