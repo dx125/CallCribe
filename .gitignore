@@ -26,3 +26,14 @@ settings.json
 *.swp
 Thumbs.db
 desktop.ini
+
+# Agent and tool state
+.claude/
+.mypy_cache/
+.ruff_cache/
+
+# Build output and archives
+build/
+dist/
+*.zip
+*.tar.gz
