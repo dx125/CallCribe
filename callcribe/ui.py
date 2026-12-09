@@ -41,11 +41,13 @@ _TRANSIENT_MS = 4000     # сколько держать временное со
 _MESSAGE_TAG = "msg-"    # префикс тега каждой фразы в тексте
 _HOVER_TAG = "hover"     # подсветка фразы под курсором
 _MESSAGE_BODY_TAG = "message"   # общий для всех фраз: поле справа под кнопку
+_SELECTED_TAG = "selected"      # фраза, выбранная стрелками
 
 
 class TranscriptWindow:
     """Живой вывод расшифровки. Текст выделяется и копируется как обычный,
-    плюс кнопка «Скопировать всё»."""
+    фразу можно выбрать стрелками и забрать по Ctrl+C, плюс кнопка
+    «Скопировать всё»."""
 
     def __init__(
         self,
@@ -191,8 +193,6 @@ class TranscriptWindow:
         self.text = scrolledtext.ScrolledText(self.root, wrap="word", font=cfg.font)
         self.text.pack(fill="both", expand=True, padx=8, pady=8)
         self.text.configure(state="disabled")   # выделять и копировать можно, править — нет
-        self.text.bind("<Control-a>", self._select_all)
-        self.text.bind("<Control-A>", self._select_all)
 
         # --- «копировать» у фразы под курсором ----------------------------
         # Одна кнопка на всё окно, а не по кнопке в каждой фразе: за звонок
@@ -203,7 +203,10 @@ class TranscriptWindow:
         self._messages: dict[str, str] = {}   # тег фразы -> её текст
         self._message_seq = 0
         self._hovered: str | None = None
+        self._selected: str | None = None     # выбранная стрелками
         self.text.tag_configure(_HOVER_TAG, background="#eef3fb")
+        # Объявлен после подсветки курсора — значит, и рисуется поверх неё.
+        self.text.tag_configure(_SELECTED_TAG, background="#c9d8f0")
         # Выделение должно оставаться видимым и поверх подсветки фразы.
         self.text.tag_raise("sel")
         self.copy_message_button = tk.Button(
@@ -216,6 +219,20 @@ class TranscriptWindow:
         self.text.bind("<MouseWheel>", lambda _e: self.root.after_idle(self._refresh_hover))
         self.text.bind("<Configure>", lambda _e: self._refresh_hover())
         self.copy_message_button.bind("<Leave>", self._on_text_leave)
+
+        # --- выбор фразы стрелками, Ctrl+C --------------------------------
+        # И на тексте, и на окне. На тексте «break» не даёт Text двигать свой
+        # невидимый курсор и прокручивать вслед за ним; на окне — чтобы
+        # клавиши работали и без щелчка по тексту.
+        self._windows = self.root.tk.call("tk", "windowingsystem") == "win32"
+        for widget in (self.text, self.root):
+            widget.bind("<Up>", self._select_previous)
+            widget.bind("<Down>", self._select_next)
+            widget.bind("<Escape>", self._drop_selected)
+            widget.bind("<Control-KeyPress>", self._on_ctrl_key)
+        # Щелчок мышью — начало обычного выделения, выбор стрелками снимается:
+        # иначе непонятно, что из двух заберёт Ctrl+C.
+        self.text.bind("<Button-1>", self._drop_selected)
 
         self._apply_texts()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -526,7 +543,13 @@ class TranscriptWindow:
     # ------------------------------------------------------------------
 
     def _message_at(self, index: str) -> str | None:
-        for tag in self.text.tag_names(index):
+        """Фраза, на чьей строке лежит index.
+
+        Смотрим на начало строки, а не на сам символ: правее конца короткой
+        фразы курсор попадает на перевод строки, тегом не помеченный, и
+        кнопка исчезала бы по дороге к ней.
+        """
+        for tag in self.text.tag_names(f"{index} linestart"):
             if tag in self._messages:
                 return tag
         return None
@@ -598,13 +621,88 @@ class TranscriptWindow:
         content = self._messages.get(self._hovered, "")
         if not content:
             return
+        self._copy_text(content)
+        self.copy_message_button.configure(text=t("ui.message_copied"))
+
+    def _copy_text(self, content: str) -> None:
         self.root.clipboard_clear()
         self.root.clipboard_append(content)
         self.root.update()   # без этого буфер обмена не успевает наполниться
-        self.copy_message_button.configure(text=t("ui.message_copied"))
         self._flash(t("ui.copied"), 1500)
 
+    # ------------------------------------------------------------------
+    # выбор фразы стрелками
+    # ------------------------------------------------------------------
+
+    def _select_previous(self, event=None) -> str | None:
+        return self._step_selection(event, -1)
+
+    def _select_next(self, event=None) -> str | None:
+        return self._step_selection(event, 1)
+
+    def _step_selection(self, event, step: int) -> str | None:
+        if event is not None and isinstance(event.widget, ttk.Combobox):
+            return None                       # у списка стрелки свои
+        tags = list(self._messages)
+        if not tags:
+            return "break"
+        if self._selected is None:
+            # Первое нажатие — нижняя из тех, что на экране: прыгать в конец,
+            # когда человек отлистал назад, незачем.
+            tag = self._last_visible_message(tags)
+        else:
+            position = tags.index(self._selected) + step
+            tag = tags[max(0, min(position, len(tags) - 1))]
+
+        self.text.tag_remove("sel", "1.0", "end")
+        self._drop_selected()
+        self._selected = tag
+        self.text.tag_add(_SELECTED_TAG, f"{tag}.first", f"{tag}.last")
+        # На последней фразе — до самого конца: остановись вид строкой выше,
+        # окно перестало бы прокручиваться за новыми фразами.
+        self.text.see("end" if tag == tags[-1] else f"{tag}.last")
+        self.text.see(f"{tag}.first")
+        self._refresh_hover()
+        return "break"
+
+    def _last_visible_message(self, tags: list[str]) -> str:
+        bottom = self.text.index(f"@{self.text.winfo_width()},{self.text.winfo_height()}")
+        for tag in reversed(tags):
+            if self.text.compare(f"{tag}.first", "<=", bottom):
+                return tag
+        return tags[0]
+
+    def _drop_selected(self, _event=None) -> None:
+        self.text.tag_remove(_SELECTED_TAG, "1.0", "end")
+        self._selected = None
+
+    def _is_key(self, event, letter: str) -> bool:
+        """Нажата ли клавиша латинской буквы, в любой раскладке.
+
+        По букве мало: в русской раскладке вместо «c» приходит «с». Код
+        клавиши в Windows от раскладки не зависит и равен коду заглавной.
+        """
+        return event.keysym in (letter, letter.upper()) or (
+            self._windows and event.keycode == ord(letter.upper())
+        )
+
+    def _on_ctrl_key(self, event) -> str | None:
+        """Ctrl+C и Ctrl+A. Прочие сочетания идут дальше своим чередом."""
+        if self._is_key(event, "a") and event.widget is self.text:
+            return self._select_all()
+        if not self._is_key(event, "c"):
+            return None
+        if self._selected is not None:
+            self._copy_text(self._messages[self._selected])
+            return "break"
+        if event.keysym in ("c", "C"):
+            return None                       # выделенное мышью копирует сам Tk
+        # Сам Tk узнаёт только латинскую «c» — в другой раскладке просим его.
+        event.widget.event_generate("<<Copy>>")
+        return "break"
+
     def _select_all(self, _event=None) -> str:
+        self._drop_selected()
         self.text.tag_add("sel", "1.0", "end-1c")
         return "break"
 
@@ -625,6 +723,7 @@ class TranscriptWindow:
         for tag in self._messages:
             self.text.tag_delete(tag)
         self._messages.clear()
+        self._selected = None
         self._hover(None)
         self._flash(t("ui.cleared"), 2500)
 

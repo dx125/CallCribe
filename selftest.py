@@ -1867,7 +1867,7 @@ def test_copy_message() -> None:
     from callcribe.i18n import get_language, set_language
     from callcribe.models import Line
     from callcribe.status import Notifier
-    from callcribe.ui import _HOVER_TAG, TranscriptWindow
+    from callcribe.ui import _HOVER_TAG, _SELECTED_TAG, TranscriptWindow
 
     class _Worker:
         ready, failed, loading = threading.Event(), threading.Event(), threading.Event()
@@ -1954,6 +1954,59 @@ def test_copy_message() -> None:
         check("курсор ушёл — кнопки и подсветки нет",
               not button.winfo_ismapped() and not window.text.tag_ranges(_HOVER_TAG))
 
+        # Короткая фраза кончается далеко от кнопки: путь к ней идёт по пустому
+        # месту той же строки, и фраза не должна при этом теряться.
+        first = f"msg-{window._message_seq - 2}"
+        _fx, fy, _fw, fh = window.text.bbox(f"{first}.first")
+        far_right = window.text.winfo_width() - 20
+        found = window._message_at(f"@{far_right},{fy + fh // 2}")
+        check("правее короткой фразы — всё ещё она", found == first, str(found))
+
+        third = f"msg-{window._message_seq}"
+        key = types.SimpleNamespace(widget=window.text, keysym="c", keycode=67)
+        clipboard.clear()
+        check("Ctrl+C без выбранной фразы остаётся за Tk",
+              window._on_ctrl_key(key) is None and not clipboard)
+        window._select_previous()
+        check("стрелка без выбора берёт последнюю фразу", window._selected == third,
+              str(window._selected))
+        window._select_previous()
+        marked = [str(i) for i in window.text.tag_ranges(_SELECTED_TAG)]
+        check("стрелка вверх — на фразу раньше, и подсвечена она",
+              window._selected == second
+              and marked == [str(i) for i in window.text.tag_ranges(second)], str(marked))
+        window._on_ctrl_key(key)
+        check("Ctrl+C копирует выбранную без метки времени",
+              root.clipboard_get() == spoken[1], repr(root.clipboard_get()))
+        window._select_previous()
+        window._select_previous()
+        check("выше первой выбор не уходит", window._selected == first, str(window._selected))
+        window._select_next()
+        check("стрелка вниз — на фразу позже", window._selected == second, str(window._selected))
+        if window._windows:
+            clipboard.clear()
+            window._on_ctrl_key(types.SimpleNamespace(
+                widget=window.text, keysym="Cyrillic_es", keycode=67))
+            check("Ctrl+C работает и в русской раскладке",
+                  root.clipboard_get() == spoken[1], repr(root.clipboard_get()))
+
+            window._drop_selected()
+            asked: list[str] = []
+            window._on_ctrl_key(types.SimpleNamespace(
+                widget=types.SimpleNamespace(event_generate=asked.append),
+                keysym="Cyrillic_es", keycode=67))
+            check("в русской раскладке выделенное мышью тоже копируется",
+                  asked == ["<<Copy>>"], str(asked))
+            window._on_ctrl_key(types.SimpleNamespace(
+                widget=window.text, keysym="Cyrillic_ef", keycode=65))
+            check("Ctrl+A работает и в русской раскладке",
+                  bool(window.text.tag_ranges("sel")))
+            window.text.tag_remove("sel", "1.0", "end")
+        window._drop_selected()
+        check("Esc или щелчок снимают выбор",
+              window._selected is None and not window.text.tag_ranges(_SELECTED_TAG))
+        window._select_previous()
+
         set_language("ru")
         window._apply_texts()
         window._hover(second)
@@ -1963,7 +2016,8 @@ def test_copy_message() -> None:
         window.clear_text()
         root.update()
         check("«Очистить» забывает фразы и прячет кнопку",
-              not window._messages and not button.winfo_ismapped())
+              not window._messages and window._selected is None
+              and not button.winfo_ismapped())
     finally:
         window._closing = True
         root.destroy()
