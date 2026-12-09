@@ -148,8 +148,10 @@ def run(
     # распознавание, поэтому оно и последнее — захват закрывается за
     # доли секунды и дописывает в очередь недосказанные фразы.
     deadline = time.monotonic() + 30
-    for thread in (capture, worker):
-        thread.join(timeout=max(0.0, deadline - time.monotonic()))
+    capture.join(timeout=max(0.0, deadline - time.monotonic()))
+    # finish() — не просто join: строки «Я», придержанные фильтром эха,
+    # обязаны попасть в файл до того, как finalize() его закроет.
+    worker.finish(timeout=deadline - time.monotonic())
 
     path = writer.finalize()
     if path:

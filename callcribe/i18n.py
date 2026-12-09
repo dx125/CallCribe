@@ -340,6 +340,12 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "end_silence_ms is too small — phrases will be torn into pieces",
         "ru": "end_silence_ms слишком мал — фразы будут рваться на куски",
     },
+    "cfg.packet_gap_small": {
+        "en": "packet_gap_end_ms={value} is too close to read_ms={read} — ordinary "
+              "delivery jitter will tear phrases apart; keep it at 500 or more",
+        "ru": "packet_gap_end_ms={value} слишком близок к read_ms={read} — обычное "
+              "дрожание доставки будет рвать фразы; держите его не меньше 500",
+    },
     "cfg.max_utterance_big": {
         "en": "max_utterance_ms={value}: whisper's window is exactly 30 s. A longer "
               "fragment is processed in several passes — latency grows and accuracy "

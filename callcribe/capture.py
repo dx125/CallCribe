@@ -173,6 +173,30 @@ class CaptureSupervisor(threading.Thread):
         with self._lock:
             return list(self._generation.sources) if self._generation else []
 
+    def settled_until(self, label: str) -> float | None:
+        """Раньше какого момента (wall-clock) ни одна фраза канала label уже
+        не появится в очереди распознавания — кроме тех, что уже в ней.
+
+        Самое раннее по всем устройствам канала (выводов бывает несколько).
+        Устройств канала нет или захват не открыт — ждать от него нечего,
+        это «сейчас». None — узнать не у кого (сегментатор без
+        settled_until, как заглушки в selftest): тогда фильтр эха
+        обходится пределом ожидания.
+        """
+        with self._lock:
+            generation = self._generation
+        if generation is None:
+            return time.time()
+        marks = []
+        for capture, segmenter, _required in generation.channels:
+            if capture.label != label:
+                continue
+            settled = getattr(segmenter, "settled_until", None)
+            if settled is None:
+                return None
+            marks.append(settled())
+        return min(marks) if marks else time.time()
+
     def _set_generation(self, generation: _Generation | None) -> None:
         with self._lock:
             self._generation = generation

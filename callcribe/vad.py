@@ -5,6 +5,7 @@ from __future__ import annotations
 import queue
 import sys
 import threading
+import time
 from collections import deque
 from typing import TYPE_CHECKING
 
@@ -72,6 +73,17 @@ class VadSegmenter(threading.Thread):
         self.start_ts = 0.0
         self._buf_start_ts = 0.0
 
+        # Докуда этот канал «рассчитался» — см. settled_until(). Пишет поток
+        # сегментатора, читает поток распознавания: оба поля — простые
+        # значения, присваивание которых атомарно.
+        self._preroll_dur = cfg.preroll_frames * self.frame_dur
+        self._idle_margin = (cfg.preroll_ms + cfg.read_ms + cfg.frame_ms) / 1000 + 0.1
+        self._settled_ts = time.time() - self._idle_margin
+        self._waiting = False
+        # Когда пришёл последний пакет — чтобы заметить, что звук пропал
+        # посреди фразы (см. _end_on_gap).
+        self._last_chunk_at = time.monotonic()
+
     # ------------------------------------------------------------------
 
     def _is_speech(self, frame: np.ndarray) -> bool:
@@ -134,6 +146,22 @@ class VadSegmenter(threading.Thread):
         rest = len(self.voiced) - cut
         self._flush(drop_frames=rest, keep_tail=rest, continued=True)
 
+    def _end_on_gap(self) -> None:
+        """Пакетов нет дольше packet_gap_end_ms, а фраза открыта — закрыть.
+
+        Собеседника оборвало посреди фразы: звонилка зависла или звук
+        выключили, и loopback молчащего вывода не отдаёт ничего — ни речи,
+        ни тишины. Ждать тишины, как обычно, значит ждать возвращения звука:
+        фраза не распознаётся, фильтр эха держит строки «Я», а вернувшийся
+        звук приклеился бы к старой фразе через дыру во времени.
+
+        Недобранный кусок кадра выбрасывается: его время — до обрыва, и
+        склеивать его с тем, что придёт после, нельзя.
+        """
+        self._flush(drop_frames=max(0, self.silence_run - self.cfg.keep_silence_frames))
+        self.buffer = np.zeros(0, dtype=np.float32)
+        self._settled_ts = self._buf_start_ts - self._preroll_dur
+
     def _reset(self) -> None:
         """Сброс состояния — например, при паузе, чтобы не склеить фразы
         по разные стороны от неё."""
@@ -141,6 +169,27 @@ class VadSegmenter(threading.Thread):
             self._flush(drop_frames=max(0, self.silence_run - self.cfg.keep_silence_frames))
         self.buffer = np.zeros(0, dtype=np.float32)
         self.preroll.clear()
+
+    def settled_until(self) -> float:
+        """Момент (wall-clock), раньше которого ни одна фраза этого канала
+        уже не начнётся, не попав сначала в очередь на распознавание.
+
+        Нужен фильтру эха (echo.py): строку «Я» можно решать, только когда
+        всё, что собеседник сказал одновременно с ней, уже распознано. Что
+        уже в очереди — видно по очереди; здесь — то, чего в ней ещё нет:
+          * фраза идёт — её начало;
+          * сегментатор ждёт звука и ничего не копит — «сейчас» минус
+            запас на блок чтения и преролл. Именно этот случай важен:
+            loopback молчащего вывода не отдаёт НИ ОДНОГО пакета, и по
+            времени последнего пакета канал казался бы застрявшим навсегда;
+          * разбирает блок — то, на чём он остановился в прошлый раз.
+        Поток не запущен или уже закончился — канал ничего не копит.
+        """
+        if not self.is_alive() or (
+            self._waiting and not self.triggered and self.capture.out_queue.empty()
+        ):
+            return time.time() - self._idle_margin
+        return self._settled_ts
 
     # ------------------------------------------------------------------
 
@@ -174,17 +223,28 @@ class VadSegmenter(threading.Thread):
     def _loop(self) -> None:
         was_paused = False
 
+        gap = self.cfg.packet_gap_end_ms / 1000
         while True:
+            self._waiting = True
             try:
-                chunk_ts, chunk = self.capture.out_queue.get(timeout=0.5)
+                # Посреди фразы просыпаемся чаще: пропавший звук надо
+                # заметить вовремя, а не с точностью до полсекунды.
+                chunk_ts, chunk = self.capture.out_queue.get(
+                    timeout=0.1 if self.triggered else 0.5
+                )
             except queue.Empty:
+                self._waiting = False
                 if self.stop_event.is_set():
                     break
                 if self.pause_event.is_set() and not was_paused:
                     self._reset()
                     was_paused = True
+                elif self.triggered and time.monotonic() - self._last_chunk_at >= gap:
+                    self._end_on_gap()
                 continue
 
+            self._waiting = False
+            self._last_chunk_at = time.monotonic()
             if was_paused:
                 was_paused = False
 
@@ -249,6 +309,13 @@ class VadSegmenter(threading.Thread):
                         self._split_at(cut)
                     else:
                         self._flush(keep_tail=self.cfg.overlap_frames, continued=True)
+
+            # Блок разобран — точка, в которой состояние согласовано: фраза
+            # либо идёт (и тогда раньше её начала ничего не появится), либо
+            # нет — и новая начнётся не раньше преролла от разобранного.
+            self._settled_ts = (
+                self.start_ts if self.triggered else self._buf_start_ts - self._preroll_dur
+            )
 
         # Дослать то, что осталось на момент остановки.
         if self.triggered:

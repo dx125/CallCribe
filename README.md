@@ -35,7 +35,7 @@ Read this bit. Most of what can go wrong is here.
 | **Disk** | ~2 GB for the environment, plus the model: about 1.6 GB for `large-v3-turbo`, about 3 GB for `large-v3`. Models are cached in `%USERPROFILE%\.cache\huggingface`, not in this folder. |
 | **Internet** | Once, to download the model. After that the app is fully offline — see [Fully offline install](#fully-offline-install) if it must never touch the network. |
 | **GPU** | Optional. An NVIDIA card with a current driver gets you a ~25x real-time margin. Without one it runs on the CPU and automatically starts with a lighter model. No system-wide CUDA toolkit needed — the wheels carry their own DLLs. |
-| **Headphones** | Strongly recommended. Over speakers the other party's voice also reaches your microphone and every phrase gets transcribed twice, once per channel. See [Limitations](#limitations). |
+| **Headphones** | Recommended. Over speakers the other party's voice also reaches your microphone and would be transcribed twice, once per channel. An [echo filter](#speaker-echo), on by default, removes those repeats from the transcript — but its thresholds have not yet been checked on real calls, so headphones remain the reliable option. |
 
 ## Install
 
@@ -196,7 +196,9 @@ VadSegmenter                    VadSegmenter          one thread per source:
                      ▼
            TranscriberWorker                          one thread per process:
       a single faster-whisper model,                  the queue itself
-      hallucination filtering                         serializes model access
+      hallucination filtering,                        serializes model access
+      echo filter (holds Me lines until
+      the overlapping Them phrase is done)
                      ▼
         ┌────────────┴────────────┐
         ▼                         ▼
@@ -220,6 +222,7 @@ VadSegmenter                    VadSegmenter          one thread per source:
 | [vad.py](callcribe/vad.py) | Cutting the stream into phrases at pauses |
 | [asr.py](callcribe/asr.py) | Loading whisper, transcription, CPU fallback |
 | [filters.py](callcribe/filters.py) | Hallucination filtering |
+| [echo.py](callcribe/echo.py) | Removing speaker echo from `Me` lines, by text and timing |
 | [transcript.py](callcribe/transcript.py) | Writing the `.md`, during and at the end |
 | [ui.py](callcribe/ui.py) | The live text window |
 | [app.py](callcribe/app.py) | Wiring and the main loop |
@@ -249,11 +252,29 @@ wins, from `settings.json` (see [Where your choices are stored](#where-your-choi
 | `prompts` | a term list per language | The only terminology hint in v1. Keep your actual stack here — measured, it is the single most effective accuracy lever. The shipped lists are ASP.NET / EF Core terms; **replace them with yours**. Whisper silently truncates the prompt at 223 tokens, and `selftest` warns if you cross it |
 | `vad_aggressiveness` | `2` (0–3) | Higher: fewer false triggers on noise, more risk of clipping quiet speech |
 | `end_silence_ms` | `600` | How much silence ends a phrase |
+| `packet_gap_end_ms` | `1000` | How long the sound may be missing altogether — not silent, absent — before an open phrase is closed. System audio delivers no packets at all while nothing plays, so when the other side cuts out mid-sentence (the meeting app freezes) there is no silence to end the phrase on. Without this it stayed open until the sound returned: untranscribed, and holding your lines in the [echo filter](#speaker-echo). Keep it well above `read_ms` (100): packets normally arrive every 100 ms, with some jitter; below 500 the app warns at startup |
 | `soft_utterance_ms` | `8000` | How long a monologue must run before the segmenter starts looking for a pause to cut at. Lower: text appears more often, phrases fragment more |
 | `max_utterance_ms` | `20000` | Hard cap. Never set above 30000 — whisper's window is exactly 30 s |
 | `beam_size` | `5` | **Do not lower it.** Measured 30% WER at `beam_size=1` against 5.9%: the model does not degrade gracefully, it drops 20–30 second stretches whole |
 | `show_speaker_labels` | `False` | `Me` / `Them` labels (or `Я` / `Собеседник`, following the interface language). Free — the two sources are genuinely separate channels |
 | `output_dir` | `~/call-transcripts` | Where the `.md` files go |
+| `echo_filter` | `True` | Removes speaker echo from your `Me` lines, see [Speaker echo](#speaker-echo). Set it to `False` to turn the filter off |
+
+### Echo filter thresholds
+
+Used only while `echo_filter` is `True`. They were derived from synthetic tests
+and **have not been checked on real calls** — treat them as a starting point.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `echo_interval_slack_s` | `0.5` | How far apart in time a `Me` line and a `Them` line may be and still be the same phrase: output and microphone latencies differ, and the VAD cuts the quieter echo in slightly different places. Raise it if echo from speakers with a long output delay (Bluetooth) slips through |
+| `echo_word_slack_s` | `1.5` | Timing tolerance for a single word. Times of words inside a line are only estimated (by their share of the characters), hence generous; for lines longer than 10 s it grows to 15% of the line's length. It must stay shorter than the pause before you repeat what you just heard — that is what separates an echo from a repeat. Higher: your word-for-word repeats start being removed. Lower: echo in long lines slips through |
+| `echo_min_run` | `3` | How many words in a row make a piece of a line echo. Lower, and common word pairs ("the fix", "да, конечно") start eating your own speech |
+| `echo_min_extra_run` | `2` | The same for further pieces of a line in which echo has already been found: when you talk over each other, the echo breaks into fragments |
+| `echo_short_overlap` | `0.5` | An echo shorter than `echo_min_run` ("Okay, thanks.") counts only as a whole line or a whole sentence, and only if it overlaps the original in time by at least this share of the shorter of the two |
+| `echo_hold_s` | `2.0` | How long a `Me` line is held when it is unknown how far the other side has been transcribed. In the app this is known, and `echo_max_hold_s` applies instead |
+| `echo_max_hold_s` | `30.0` | Safety limit on holding a `Me` line in the app. Normally a line waits exactly until the overlapping `Them` phrase is transcribed, and not at all when they are silent |
+| `echo_history_s` | `30.0` | How long `Them` lines are remembered for comparison |
 
 ## Choosing a language
 
@@ -398,6 +419,85 @@ If a cliché that is not on the list turns up in your transcript, add it to
 alone would also cut a real conversation about localization, whereas
 `subtítulos realizados por` only catches the cliché.
 
+## Speaker echo
+
+Without headphones, the other side's voice comes out of the speakers and into
+your microphone as well. Both channels are transcribed, so each of their
+phrases would appear twice: once as `Them` and once as `Me`. The echo filter
+([echo.py](callcribe/echo.py)) removes those repeats. **It is on by default.**
+
+It works on the transcribed text, not on the sound. A piece of a `Me` line is
+treated as echo when its words match a `Them` line **and** were spoken at the
+same time. The timing condition is what tells an echo from you repeating their
+words back: a repeat comes after the original, an echo comes with it.
+
+| `Me` line as transcribed | `Them` line | What is kept |
+|---|---|---|
+| `Did you push the fix to staging?` | `Did you push the fix to staging?` | nothing, the line is dropped |
+| `Did you push the fix to staging? Yes, an hour ago.` | the same question | `Yes, an hour ago.` |
+| `Did you push the fix? No.` | `Did you push the fix?` | `No.` |
+| `So the migration failed, wait, really? Because the connection string was wrong.` | `So the migration failed because the connection string was wrong.` | `Wait, really?` |
+| `Thursday at three.`, a second after they finished | `Thursday at three?` | everything: a repeat, not an echo |
+
+The second row is the most common case, and the reason the filter cuts pieces
+out of lines instead of only dropping whole lines: if you answer right after
+they finish, the microphone's segmenter sees no pause, and the echo and your
+answer arrive as a single phrase.
+
+The rules, briefly:
+
+- Whisper transcribes the same sound slightly differently each time, so the
+  comparison tolerates case, punctuation, word endings, `we'll` / `we will`
+  and `3` / `three`.
+- A piece counts as echo from `echo_min_run` (3) words in a row. A shorter
+  echo ("Okay, thanks.", "Готово?") is removed only as a whole line or a
+  whole sentence that overlaps the original in time.
+- Where your text starts a new sentence and theirs does not, the echo ends
+  there. In `Ты посмотрел логи? Да.` against `Ты посмотрел логи, да?` your
+  answer `Да.` is kept, even though their question ends with the same word.
+- Whatever remains after the echo is yours and is kept however short it is:
+  `No.`, `Да.`, `Ok.`, `Thank you.`. The [hallucination
+  filter](#what-is-done-about-hallucinations) is not applied to it.
+- When in doubt, the text is kept. A stray word of echo left in the transcript
+  is tolerable; your own words going missing is not.
+
+**Your lines may wait.** Both channels share one transcription queue, so the
+echo can be transcribed before the original. A `Me` line is therefore held
+until everything the other side said at the same time has been transcribed.
+The app knows where their phrase is: still being recorded, waiting in the
+queue, or done. When they are silent, your lines appear without delay. When
+you talk over each other, your line waits for their phrase, which on the CPU
+can take a few seconds. If their sound cuts out mid-sentence — the meeting app
+freezes — their phrase is closed after `packet_gap_end_ms` (1 s) without
+audio, transcribed as it is, and your lines are released. `echo_max_hold_s`
+(30 s) is only a safety limit. A held line is shown *when it is released*,
+which affects the order in the window but not in the file, see
+[Limitations](#limitations).
+
+**On exit** held lines are decided and written before the file is finalized,
+even if transcription does not finish within its 30-second shutdown budget.
+
+**Status: the thresholds have not been checked on real calls.** They were
+derived from synthetic tests in `selftest.py`: text with realistic timing, plus
+phrase boundaries from the real segmenter on simulated room echo. Expect some
+echo to slip through now and then, and — less often — a word of yours to be
+removed when it coincides with theirs in both wording and time. When the app
+exits, the log (`%LOCALAPPDATA%\CallCribe\logs\callcribe.log`) records how
+many lines it touched: `echo filter: N line(s) dropped, M trimmed`.
+
+**Turning it off.** In [config.py](callcribe/config.py) change
+
+```python
+    echo_filter: bool = True
+```
+
+to `False` and restart. Both copies of every echoed phrase come back; set
+`show_speaker_labels = True` to tell them apart. Worth doing if you always use
+headphones — the filter then has nothing to remove but still holds your lines
+while the other side is talking — or if you notice your own words going
+missing. In the second case a note of the phrase helps: real examples are what
+the thresholds need.
+
 ## Long speech and performance
 
 Measured on an RTX 4070 Ti, `large-v3`/`float16`/`beam=5`, live Russian speech:
@@ -466,13 +566,24 @@ the CPU the app warns in the status line.
   streaming: segmentation follows pauses, not words. Word-by-word subtitles
   need a fundamentally different model (NVIDIA Parakeet with cache-aware
   streaming, for instance).
-- **Headphones needed.** Over speakers the other party's voice also reaches
-  your microphone, and each of their phrases is transcribed twice, once per
-  channel. There is no echo cancellation in v1. This is **the most common cause
-  of "the text is doubled"**: two lines with the same timestamp and nearly the
-  same text. With `show_speaker_labels=False` they are indistinguishable in the
-  file and look like a bug; turn the labels on and you will see it is `Me` and
-  `Them`, i.e. echo.
+- **Speaker echo is filtered by text, and the filter is not tuned on real
+  calls.** Over speakers the other party's voice also reaches your microphone.
+  The [echo filter](#speaker-echo), on by default, removes the resulting
+  repeats from your `Me` lines, but its thresholds come from synthetic tests
+  only: some echo may still get through, and occasionally a word of yours that
+  matches theirs at the same moment (both saying "yes" at once) may be removed.
+  There is no acoustic echo cancellation — the echo is still transcribed, which
+  costs CPU time, and only then removed. Headphones remain the reliable
+  option. To turn the filter off, set `echo_filter` to `False` in
+  [config.py](callcribe/config.py).
+- **In the window, a `Me` line can appear after a later `Them` line.** The
+  window shows lines in the order they are released, not sorted. With the
+  echo filter on, a `Me` line is held until the overlapping `Them` phrase is
+  transcribed, so it can land below a line of theirs that started later. The
+  timestamp in front of each line is its real start time. **The saved file has
+  the correct order:** on a clean close it is re-sorted by start time (during
+  the call the `.md` is in arrival order too). When echo is cut from the start
+  of a line, its timestamp moves to the estimated start of your own words.
 - **Every audio output is captured**, and everything they play, not just the
   call: music, a browser video, notifications all land in the transcript. Each
   output gets its own capture thread — speakers, a second headset, a monitor
@@ -509,14 +620,18 @@ the CPU the app warns in the status line.
   the log. Closing that one kills the process hard (CTranslate2 carries an
   Intel runtime with its own console-close handler) and the file is not
   re-sorted by time. The lines are on disk regardless — they are written as
-  they arrive.
+  they arrive — except `Me` lines the echo filter is still holding at that
+  moment, which are lost.
 
 ## Saving
 
 Lines are written to the `.md` **as they are transcribed**, not at the end: a
 crash or a kill should not eat a forty-minute call. On a clean window close the
 file is rewritten, sorted by phrase start time — two independent channels
-arrive interleaved.
+arrive interleaved. The window is never re-sorted: it shows lines as they are
+released, and with the echo filter on a `Me` line can appear after a later
+`Them` line (see [Limitations](#limitations)). The saved file is the one with
+the correct order.
 
 ## When it crashes
 
@@ -580,8 +695,24 @@ on the CPU with too heavy a model. Pick `large-v3-turbo` or smaller in the
 does not second-guess a model you chose yourself.
 
 **Text appears doubled, two nearly identical lines.** Speaker echo through
-speakers. Use headphones. Set `show_speaker_labels = True` in `config.py` to
-confirm — you will see `Me` and `Them` rather than one line twice.
+speakers. Set `show_speaker_labels = True` in `config.py` to confirm — you will
+see `Me` and `Them` rather than one line twice. The [echo
+filter](#speaker-echo) should remove such lines; check that `echo_filter` is
+`True`. If a doubled line still gets through, your microphone's copy was most
+likely transcribed too differently to match, or arrived too late — speakers
+with a long output delay, such as Bluetooth ones, can need a larger
+`echo_interval_slack_s`. Headphones remove the problem at the source.
+
+**Some of my own words are missing.** The echo filter took them for echo. That
+only happens when your words match what the other side said at the same
+moment. Set `echo_filter = False` in `config.py` to rule it out, and if you can,
+note the phrase: the thresholds have not been tuned on real calls, and real
+examples are what is needed to tune them.
+
+**My line appears below a later line of theirs.** Expected with the echo
+filter on: your line waited for their overlapping phrase to be transcribed.
+The timestamps are right, and the saved file is sorted by them on close. See
+[Limitations](#limitations).
 
 **It transcribes music and browser videos.** Loopback takes everything the
 system plays. Use **Pause**.
@@ -621,8 +752,9 @@ keeps pace with a conversation there.
 
 The app itself (`python -m callcribe`) is Windows-only, but `selftest.py` is
 not. It pushes synthetic audio through the resampler and the VAD, exercises the
-hallucination filter, the message catalog, settings and model switching, and
-drives the recognition thread with a stub in place of `faster-whisper`. It needs
+hallucination filter, the echo filter, the message catalog, settings and
+model switching, and drives the recognition thread with a stub in place of
+`faster-whisper`. It needs
 no sound device, no GPU and no network. It was run on Ubuntu 24.04 with
 Python 3.12 and 3.13; 3.12 is the recommended version.
 
@@ -666,7 +798,10 @@ the GPU supports. The minimal install does not hit it.
 - Replacing pause-based segmentation with a streaming model for word-by-word
   subtitles.
 - An "Export" button with a format choice (`.txt`, `.docx`).
-- Echo cancellation, so speakers become usable.
+- Tuning the echo filter's thresholds on recordings of real calls.
+- Acoustic echo cancellation (on the sound, before transcription), so the echo
+  is not transcribed at all — today it costs CPU time before the filter drops
+  it.
 - More interface languages.
 
 ## License

@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import argparse
+import collections
 import contextlib
 import importlib.util
 import io
@@ -1364,8 +1365,9 @@ def test_duplicates() -> None:
 
     # --- 5. Эхо между каналами -------------------------------------------
     # Работа без наушников: голос из колонок уходит в loopback И попадает
-    # в микрофон. Конвейер обязан отдать ДВЕ фразы — склеить их он не может
-    # и не должен, — но по метке канала их видно, что это одно и то же.
+    # в микрофон. Сегментатор обязан отдать ДВЕ фразы — на уровне звука
+    # склеить их он не может и не должен. Эхо убирается позже, по тексту
+    # и времени уже распознанных строк: см. echo.py и test_echo().
     from callcribe.models import Line
     from callcribe.transcript import TranscriptWriter
 
@@ -1407,6 +1409,896 @@ def test_duplicates() -> None:
         and len({shown._format(line)[10:] for line in same}) == 2,
         "с метками — две разные строки, без меток — две одинаковых",
     )
+
+
+def _echo_line(label: str, start: float, end: float, text: str, t0: float = 1_000.0):
+    from callcribe.models import Line
+
+    return Line(t0 + start, label, text, t0 + end)
+
+
+def _echo_verdict(me, them, cfg: Config | None = None):
+    """Решение по одной строке «Я»: (итог, строка-результат)."""
+    from callcribe.echo import strip_echo
+
+    result = strip_echo(me, them, cfg or Config())
+    if result is None:
+        return "выброшена", None
+    if result is me:
+        return "не тронута", result
+    return "обрезана", result
+
+
+def _segment_intervals(cfg: Config, signal: np.ndarray, t0: float):
+    return [(u.ts, u.ts + u.duration) for u in _run_segmenter(cfg, signal, t0, settle=0.8)]
+
+
+def test_echo() -> None:
+    """Эхо колонок в микрофоне: строки «Я», повторяющие собеседника.
+
+    Проверяется чистая логика (echo.py) на тексте и времени — без модели и
+    без звука. Тексты подобраны под то, как whisper пишет один и тот же
+    звук дважды: регистр, пунктуация, окончания, «3» вместо «three».
+    Половина проверок — обратная сторона: собственная речь, похожая на
+    эхо, обязана остаться нетронутой.
+    """
+    section("Эхо колонок в микрофоне")
+    from callcribe.echo import EchoFilter, strip_echo
+    from callcribe.models import Line
+
+    me, them = "me", "them"
+    L = _echo_line
+
+    # --- 1. Строка «Я» — эхо целиком -------------------------------------
+    question = L(them, 0.21, 2.76, "Did you push the fix to staging?")
+    verdict, _ = _echo_verdict(L(me, 0.00, 2.85, "Did you push the fix to staging?"), [question])
+    check("чистое эхо выброшено", verdict == "выброшена", verdict)
+
+    cases = [
+        ("регистр, пунктуация, окончание",
+         L(me, 0.1, 3.0, "миграция базы данных не накатилось надо смотреть логи"),
+         [L(them, 0.2, 2.9, "Миграция базы данных не накатилась, надо смотреть логи.")]),
+        ("«we will … 3» против «we'll … three»",
+         L(me, 0.1, 2.9, "We will deploy it on Thursday at 3."),
+         [L(them, 0.2, 2.8, "We'll deploy it on Thursday at three.")]),
+        ("эхо поймало только часть фразы",
+         L(me, 0.6, 2.0, "look at the logs first"),
+         [L(them, 0.2, 2.0, "Let's look at the logs first.")]),
+        ("одна строка «Я» на две строки собеседника",
+         L(me, 0.1, 4.6, "Let's look at the logs first, then we decide about the rollback."),
+         [L(them, 0.2, 2.0, "Let's look at the logs first."),
+          L(them, 2.6, 4.5, "Then we decide about the rollback.")]),
+        ("короткое эхо в два слова",
+         L(me, 0.25, 0.95, "Okay, thanks."),
+         [L(them, 0.2, 0.9, "Okay, thanks.")]),
+    ]
+    for name, line, history in cases:
+        verdict, _ = _echo_verdict(line, history)
+        check(f"эхо выброшено: {name}", verdict == "выброшена", verdict)
+
+    # --- 2. Эхо и своя речь в одной строке --------------------------------
+    # Ответил сразу, как собеседник договорил: сегментатор микрофона не
+    # дождался паузы, и эхо с ответом ушли одной фразой.
+    verdict, result = _echo_verdict(
+        L(me, 0.00, 4.32, "Did you push the fix to staging? Yes, pushed it an hour ago."),
+        [question],
+    )
+    text = result.text if result else None
+    check("эхо + быстрый ответ — остался только ответ",
+          text == "Yes, pushed it an hour ago.", repr(text))
+    check("начало ответа сдвинуто за эхо — в файле он встанет после вопроса",
+          result is not None and result.ts > question.ts and result.end == 1_000.0 + 4.32,
+          f"начало +{result.ts - 1_000.0:.2f} с, вопрос с +0.21 с" if result else "")
+
+    verdict, result = _echo_verdict(
+        L(me, 0.0, 4.0, "Yes. Did you push the fix to staging?"),
+        [L(them, 1.0, 4.0, "Did you push the fix to staging?")],
+    )
+    check("ответ на прошлую реплику + эхо новой — ответ остался",
+          result is not None and result.text == "Yes.",
+          repr(result.text if result else None))
+
+    # Одновременная речь: реплика посреди фразы собеседника. Её слов в
+    # его строке нет — остаются только они.
+    talk = [
+        ("en", L(me, 0.1, 4.1,
+                 "So the migration failed, wait, really? Because the connection string was wrong."),
+         L(them, 0.2, 4.0, "So the migration failed because the connection string was wrong."),
+         "Wait, really?"),
+        ("ru", L(me, 0.1, 4.2,
+                 "Короче, миграция упала, подожди, а почему? Потому что строка подключения была кривая."),
+         L(them, 0.2, 4.0, "Короче, миграция упала, потому что строка подключения была кривая."),
+         "Подожди, а почему?"),
+    ]
+    for lang, line, original, expected in talk:
+        verdict, result = _echo_verdict(line, [original])
+        got = result.text if result else None
+        check(f"одновременная речь ({lang}) — своя вставка сохранена, эхо вокруг вырезано",
+              got == expected, repr(got))
+
+    # Одновременная речь, где whisper записал своё слово НА МЕСТЕ чужого:
+    # выравнивание видит подмену, а не вставку. Решение в пользу своей речи.
+    verdict, result = _echo_verdict(
+        L(me, 0.1, 3.0, "Did you push the wait fix to staging?"),
+        [L(them, 0.2, 3.0, "Did you push the code fix to staging?")],
+    )
+    check("своё слово на месте чужого внутри эха — сохранено",
+          result is not None and result.text == "Wait",
+          repr(result.text if result else None))
+
+    # Искажённый край эха: «3» против «three» сразу перед ответом. Без
+    # чистки краёв в строке осталось бы «3. Sounds good.»
+    verdict, result = _echo_verdict(
+        L(me, 0.1, 3.6, "We deploy on Thursday at 3. Sounds good."),
+        [L(them, 0.2, 2.8, "We deploy on Thursday at three.")],
+    )
+    check("искажённый край эха («3» / «three») вырезан вместе с эхом",
+          result is not None and result.text == "Sounds good.",
+          repr(result.text if result else None))
+
+    verdict, result = _echo_verdict(
+        L(me, 0.0, 5.0, "Thursday at three? Thursday at three."),
+        [L(them, 0.2, 2.8, "Thursday at three?")],
+    )
+    check("эхо + дословный переспрос в одной строке — переспрос остался",
+          result is not None and result.text == "Thursday at three.",
+          repr(result.text if result else None))
+
+    verdict, result = _echo_verdict(
+        L(me, 0.0, 3.6, "Did you push the fix? Fixed, yes."),
+        [L(them, 0.2, 3.5, "Did you push the fix to staging?")],
+    )
+    check("ответ, похожий на недосказанный хвост эха, не съеден",
+          result is not None and result.text == "Fixed, yes.",
+          repr(result.text if result else None))
+
+    # --- 2б. Короткий ответ после эха -----------------------------------
+    # Остаток после эха — это своя речь, как бы коротка она ни была.
+    # Фильтр галлюцинаций (он выбросил бы «No.», «Да.», «Ok.», «Thank
+    # you.») к остатку не применяется.
+    q_en = [L(them, 0.2, 2.0, "Did you push the fix?")]
+    q_ru = [L(them, 0.2, 2.0, "Ты выкатил фикс на стенд?")]
+    answers = [(q_en, "Did you push the fix? ", a) for a in
+               ("Yes.", "No.", "Ok.", "Sure.", "Bye.", "Thank you.")]
+    answers += [(q_ru, "Ты выкатил фикс на стенд? ", a) for a in ("Да.", "Нет.", "Ага.", "Угу.")]
+    for history, asked, answer in answers:
+        verdict, result = _echo_verdict(L(me, 0.0, 3.0, asked + answer), history)
+        check(f"короткий ответ после эха сохранён: {answer!r}",
+              result is not None and result.text == answer,
+              repr(result.text if result else None))
+
+    tricky = [
+        ("эхо потеряло «yet» — «Yes» не принят за его искажение",
+         L(me, 0.0, 3.0, "Did you push the fix? Yes."),
+         [L(them, 0.2, 2.2, "Did you push the fix yet?")], "Yes."),
+        ("вопрос с хвостиком «, да?», эхо хвостик потеряло",
+         L(me, 0.0, 2.2, "Ты посмотрел логи? Да."),
+         [L(them, 0.1, 1.5, "Ты посмотрел логи, да?")], "Да."),
+        ("вопрос с хвостиком «, да?», эхо его сохранило",
+         L(me, 0.0, 2.4, "Ты посмотрел логи, да? Да."),
+         [L(them, 0.1, 1.5, "Ты посмотрел логи, да?")], "Да."),
+        ("«right?» в конце вопроса и «Right.» в ответ",
+         L(me, 0.0, 2.6, "It works on staging, right? Right."),
+         [L(them, 0.1, 1.9, "It works on staging, right?")], "Right."),
+        ("вопрос в одно слово — эхо целым предложением",
+         L(me, 0.0, 1.6, "Готово? Да."), [L(them, 0.1, 0.8, "Готово?")], "Да."),
+        ("вопрос в два слова — эхо целым предложением",
+         L(me, 0.0, 2.0, "All good? Yes, all good."),
+         [L(them, 0.1, 1.2, "All good?")], "Yes, all good."),
+    ]
+    for name, line, history, expected in tricky:
+        verdict, result = _echo_verdict(line, history)
+        check(f"своё после эха сохранено: {name}",
+              result is not None and result.text == expected,
+              repr(result.text if result else None))
+
+    verdict, _ = _echo_verdict(L(me, 0.0, 1.6, "Готово? Да."),
+                               [L(them, 0.1, 1.2, "Готово к релизу?")])
+    check("своё предложение против НАЧАЛА чужого — не эхо целым предложением",
+          verdict == "не тронута", verdict)
+
+    # --- 3. Своя речь, которую трогать нельзя ----------------------------
+    own = [
+        ("собеседник молчит",
+         L(me, 0.2, 2.0, "I will check the pipeline logs."), []),
+        ("собеседник говорит о другом одновременно",
+         L(me, 0.2, 4.0, "I will check the pipeline logs after lunch today."),
+         [L(them, 0.1, 4.2, "We also need to update the documentation for the release.")]),
+        ("переспросил дословно после паузы",
+         L(me, 3.2, 4.6, "Thursday at three."), [L(them, 0.2, 2.8, "Thursday at three?")]),
+        ("переспросил дословно почти без паузы",
+         L(me, 3.0, 4.0, "Thursday at three."), [L(them, 0.2, 2.8, "Thursday at three?")]),
+        ("«да» в ответ на «да» — после, а не одновременно",
+         L(me, 1.0, 1.4, "Yes."), [L(them, 0.2, 0.6, "Yes.")]),
+        ("«да» поддакнул посреди его фразы",
+         L(me, 1.4, 1.8, "Yes."), [L(them, 0.2, 2.8, "Yes, exactly, that is the plan.")]),
+        ("два общих слова — не эхо",
+         L(me, 0.3, 2.3, "I think the fix is risky."), [L(them, 0.2, 2.5, "Did you push the fix?")]),
+        ("та же фраза, но через полминуты",
+         L(me, 40.0, 42.5, "Did you push the fix to staging?"), [question]),
+        ("строка без времени конца",
+         Line(1_000.0, me, "Did you push the fix to staging?"), [Line(1_060.0, them, "Hi")]),
+    ]
+    for name, line, history in own:
+        verdict, _ = _echo_verdict(line, history)
+        check(f"своя речь не тронута: {name}", verdict == "не тронута", verdict)
+
+    # Порог по числу слов решает только для куска, который не целое
+    # предложение: эхо целой строкой или целым предложением идёт другим
+    # путём. Поэтому — одновременная речь, где эхо рвётся посреди фразы.
+    verdict, _ = _echo_verdict(
+        L(me, 0.1, 4.1,
+          "So the migration failed, wait, really? Because the connection string was wrong."),
+        [L(them, 0.2, 4.0, "So the migration failed because the connection string was wrong.")],
+        Config(echo_min_run=99),
+    )
+    check("пороги берутся из Config", verdict == "не тронута",
+          "echo_min_run=99 — эхо вокруг вставки остаётся")
+    verdict, _ = _echo_verdict(L(me, 0.25, 0.95, "Okay, thanks."),
+                               [L(them, 0.2, 0.9, "Okay, thanks.")],
+                               Config(echo_short_overlap=1.01))
+    check("порог наложения для эха во всю строку — тоже из Config", verdict == "не тронута",
+          "echo_short_overlap=1.01 — короткое эхо остаётся")
+
+    # --- 4. Поток строк: порядок, ожидание, остановка --------------------
+    echo = L(me, 0.00, 2.85, "Did you push the fix to staging?")
+    flt = EchoFilter(Config())
+    first = flt.push(question, now=0.0)
+    check("строка собеседника проходит сразу и без изменений",
+          first == [question] and first[0] is question)
+    check("эхо, пришедшее после оригинала, выброшено сразу",
+          flt.push(echo, now=0.1) == [] and flt.held == 0 and flt.dropped == 1,
+          f"держится {flt.held}, выброшено {flt.dropped}")
+
+    flt = EchoFilter(Config())
+    early = flt.push(echo, now=0.0)
+    check("эхо, пришедшее РАНЬШЕ оригинала, придержано", early == [] and flt.held == 1)
+    later = flt.push(question, now=0.8)
+    check("а с приходом оригинала выброшено", later == [question] and flt.held == 0,
+          f"вышло {[line.label for line in later]}")
+
+    flt = EchoFilter(Config(echo_hold_s=2.0))
+    mine = L(me, 0.2, 2.0, "I will check the pipeline logs.")
+    check("своя строка при молчащем собеседнике ждёт не дольше echo_hold_s",
+          flt.push(mine, now=0.0) == [] and flt.poll(now=1.9) == []
+          and flt.poll(now=2.0) == [mine])
+
+    flt = EchoFilter(Config())
+    flt.push(mine, now=0.0)
+    released = flt.advance(1_000.0 + 2.0, now=0.1)
+    check("advance(): собеседник распознан дальше строки — отпущена без ожидания",
+          released == [mine], f"вышло {len(released)}")
+
+    flt = EchoFilter(Config())
+    reply = L(me, 0.00, 4.32, "Did you push the fix to staging? Yes, pushed it an hour ago.")
+    flt.push(reply, now=0.0)
+    out = flt.push(question, now=0.5)
+    # Строка «Я» тянется на 1.5 с дальше строки собеседника: там он мог
+    # сказать ещё что-то, и его строка, возможно, ещё распознаётся.
+    check("строка «Я», которая длиннее оригинала, ждёт дальше",
+          out == [question] and flt.held == 1, f"держится {flt.held}")
+    out = flt.poll(now=2.0)
+    check("по сроку ожидания выходит уже обрезанной",
+          [line.text for line in out] == ["Yes, pushed it an hour ago."] and flt.trimmed == 1,
+          repr([line.text for line in out]))
+
+    # Остановка: придержано и эхо, и эхо с ответом, и своя речь. Все три
+    # строки тянутся дальше конца строки собеседника (+ допуск) — поэтому
+    # и придержаны, — и решить их может только flush().
+    flt = EchoFilter(Config())
+    flt.push(L(them, 0.2, 2.8, "Did you push the fix to staging?"), now=0.0)
+    held_lines = [
+        L(me, 0.0, 3.4, "Did you push the fix to staging?"),            # эхо с хвостом VAD
+        L(me, 0.0, 4.4, "Did you push the fix to staging? Yes, an hour ago."),
+        L(me, 10.0, 12.0, "Let me check the dashboard."),
+    ]
+    pushed = [flt.push(line, now=0.1) for line in held_lines]
+    check("перед остановкой придержаны все три строки «Я»",
+          pushed == [[], [], []] and flt.held == 3, f"держится {flt.held}")
+    rest = flt.flush()
+    check("flush(): эхо среди придержанного выброшено, эхо с ответом обрезано",
+          [line.text for line in rest] == ["Yes, an hour ago.", "Let me check the dashboard."]
+          and flt.dropped == 1 and flt.trimmed == 1,
+          repr([line.text for line in rest]))
+    check("flush(): своя строка вышла как есть, ничего не осталось",
+          rest[-1:] == [held_lines[2]] and rest[-1] is held_lines[2] and flt.held == 0)
+    check("flush() без придержанного — пусто", EchoFilter(Config()).flush() == [])
+
+    flt = EchoFilter(Config(echo_history_s=30.0))
+    flt.push(question, now=0.0)
+    flt.push(L(them, 60.0, 61.0, "Okay."), now=1.0)
+    late = L(me, 0.1, 2.8, "Did you push the fix to staging?")
+    check("старые строки собеседника забываются (echo_history_s)",
+          flt.push(late, now=1.0) == [late], "через минуту совпадать не с чем")
+
+    off = EchoFilter(Config(echo_filter=False))
+    check("echo_filter=False — всё проходит как есть",
+          off.push(echo, now=0.0) == [echo] and off.held == 0)
+
+    other = L("кто-то", 0.0, 2.85, "Did you push the fix to staging?")
+    check("строки с чужой меткой фильтр не трогает",
+          EchoFilter(Config()).push(other, now=0.0) == [other])
+
+    # --- 5. Время — от настоящего сегментатора ---------------------------
+    # Интервалы строк не выдуманы, а получены тем же VadSegmenter, что
+    # работает в приложении: эхо тише, VAD режет его не там же, где
+    # оригинал, а быстрый ответ склеивается с эхом в одну фразу.
+    cfg = Config()
+    sr = cfg.sample_rate_target
+    rng = np.random.default_rng(0)
+
+    def echo_of(x: np.ndarray) -> np.ndarray:
+        room = np.zeros(int(0.05 * sr), np.float32)
+        room[0] = 1.0
+        room[1:] = rng.normal(0, 0.02, len(room) - 1) * np.exp(-np.arange(1, len(room)) / 200)
+        y = np.convolve(x, room)[: len(x)] * 0.25
+        y = np.concatenate([np.zeros(int(0.08 * sr), np.float32), y])[: len(x)]
+        return (y + rng.normal(0, 0.002, len(x))).astype(np.float32)
+
+    t0 = 1_000.0
+    speech = chirp(2.0, sr, 110.0, 170.0)
+    answer = chirp(1.2, sr, 200.0, 260.0)
+    loop = np.concatenate([np.zeros(int(0.5 * sr), np.float32), speech,
+                           np.zeros(int(3.0 * sr), np.float32)])
+    mic_echo = echo_of(loop)
+    mic_reply = mic_echo.copy()
+    mic_reply[int(2.85 * sr): int(2.85 * sr) + len(answer)] += answer
+
+    loop_spans = _segment_intervals(cfg, loop, t0)
+    echo_spans = _segment_intervals(cfg, mic_echo, t0)
+    reply_spans = _segment_intervals(cfg, mic_reply, t0)
+    shape_ok = len(loop_spans) == len(echo_spans) == len(reply_spans) == 1
+    check("сегментатор: эхо — одна фраза, эхо с ответом — тоже одна",
+          shape_ok,
+          f"собеседник {len(loop_spans)}, эхо {len(echo_spans)}, эхо+ответ {len(reply_spans)}")
+    if shape_ok:
+        (l0, l1), (e0, e1), (r0, r1) = loop_spans[0], echo_spans[0], reply_spans[0]
+        original = Line(l0, them, "Did you push the fix to staging?", l1)
+        verdict, _ = _echo_verdict(Line(e0, me, "Did you push the fix to staging?", e1), [original])
+        check("на интервалах сегментатора чистое эхо выброшено", verdict == "выброшена",
+              f"собеседник {l0 - t0:.2f}..{l1 - t0:.2f} с, эхо {e0 - t0:.2f}..{e1 - t0:.2f} с")
+        verdict, result = _echo_verdict(
+            Line(r0, me, "Did you push the fix to staging? Yes, pushed it an hour ago.", r1),
+            [original],
+        )
+        check("на интервалах сегментатора от эха с ответом остался ответ",
+              result is not None and result.text == "Yes, pushed it an hour ago."
+              and result.ts > original.ts,
+              f"{result.text!r} с +{result.ts - t0:.2f} с, фраза «Я» {r0 - t0:.2f}..{r1 - t0:.2f} с"
+              if result else repr(None))
+
+    # --- 6. Строка из распознавания несёт время конца --------------------
+    check("Line без end — строка-точка, как раньше", Line(1.0, me, "x").end is None)
+    _check_worker_line_end()
+
+
+class _SpeakingModel:
+    """Заглушка whisper, которая «распознаёт» одну и ту же фразу."""
+
+    class _Segment:
+        text = "Надо проверить логи деплоя"
+        no_speech_prob = 0.0
+        avg_logprob = -0.1
+
+    def transcribe(self, audio, **kwargs):
+        return iter([self._Segment()]), _FakeInfo(kwargs.get("language"), ())
+
+
+def _check_worker_line_end() -> None:
+    """Поток распознавания ставит строке время конца = начало + длина звука."""
+    import tempfile
+
+    from callcribe.asr import TranscriberWorker
+    from callcribe.status import Notifier
+    from callcribe.transcript import TranscriptWriter
+
+    with tempfile.TemporaryDirectory() as folder:
+        cfg = Config(output_dir=__import__("pathlib").Path(folder), language="ru")
+        source: "queue.Queue[Utterance]" = queue.Queue()
+        shown: queue.Queue = queue.Queue()
+        stop = threading.Event()
+        writer = TranscriptWriter(cfg)
+        worker = TranscriberWorker(cfg, source, shown, stop, Notifier(), writer)
+        worker._load_model = lambda: _SpeakingModel()
+        worker.device_label = "fake · cpu/int8"
+
+        start = 1_700_000_000.0
+        source.put(Utterance("me", start, np.zeros(int(2.5 * 16_000), np.float32)))
+        stop.set()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            worker.run()
+        writer.finalize()
+
+        lines = []
+        while not shown.empty():
+            lines.append(shown.get_nowait())
+        ok = len(lines) == 1 and lines[0].end is not None and abs(lines[0].end - (start + 2.5)) < 1e-6
+        check("распознанная строка несёт время конца — начало + длина звука", ok,
+              f"длина {lines[0].end - lines[0].ts:.2f} с" if ok else f"строк: {len(lines)}")
+
+
+class _ScriptedSegment:
+    no_speech_prob = 0.0
+    avg_logprob = -0.1
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+
+class _ScriptedModel:
+    """Заглушка whisper: текст фразы выбирается по метке в первом сэмпле."""
+
+    def __init__(self, texts: dict[int, str], delay: float = 0.0) -> None:
+        self.texts = texts
+        self.delay = delay
+
+    def transcribe(self, audio, **kwargs):
+        if self.delay:
+            time.sleep(self.delay)
+        key = int(round(float(audio[0]) * 1000))
+        return iter([_ScriptedSegment(self.texts[key])]), _FakeInfo(kwargs.get("language"), ())
+
+
+class _FakeProducer:
+    """Вместо наблюдателя захвата: жив ли и докуда «рассчитался» собеседник."""
+
+    def __init__(self, settled: float | None, alive: bool = False) -> None:
+        self.settled = settled
+        self.alive = alive
+        self.asked: list[str] = []
+
+    def is_alive(self) -> bool:
+        return self.alive
+
+    def settled_until(self, label: str) -> float | None:
+        self.asked.append(label)
+        return self.settled
+
+
+def _scripted_utt(label: str, key: int, start: float, seconds: float) -> Utterance:
+    audio = np.zeros(int(seconds * 16_000), np.float32)
+    audio[0] = key / 1000
+    return Utterance(label, start, audio)
+
+
+def _echo_worker(folder: str, texts: dict[int, str], producer, delay: float = 0.0, **cfg_kw):
+    from pathlib import Path
+
+    from callcribe.asr import TranscriberWorker
+    from callcribe.status import Notifier
+    from callcribe.transcript import TranscriptWriter
+
+    cfg = Config(output_dir=Path(folder), language="en", show_speaker_labels=True, **cfg_kw)
+    writer = TranscriptWriter(cfg)
+    worker = TranscriberWorker(cfg, queue.Queue(), queue.Queue(), threading.Event(),
+                               Notifier(), writer)
+    model = _ScriptedModel(texts, delay)
+    worker._load_model = lambda: model
+    worker.model = model
+    worker.device_label = "fake · cpu/int8"
+    worker.producer = producer
+    return worker, writer
+
+
+def _shown(worker) -> list[tuple[str, str]]:
+    out = []
+    while not worker.gui_queue.empty():
+        line = worker.gui_queue.get_nowait()
+        out.append((line.label, line.text))
+    return out
+
+
+def _saved(path) -> list[str]:
+    """Строки реплик из сохранённого файла — без заголовка и времени."""
+    if path is None:
+        return []
+    body = [row for row in path.read_text(encoding="utf-8").splitlines() if row.startswith("`")]
+    return [row.split(" ", 1)[1] for row in body]
+
+
+def _quiet(call):
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        return call()
+
+
+def test_echo_worker() -> None:
+    """Фильтр эха в потоке распознавания: окно, файл и остановка."""
+    section("Эхо в потоке распознавания")
+    import tempfile
+
+    from callcribe.i18n import speaker
+    from callcribe.models import Line
+
+    me, them = "me", "them"
+    base = time.time() - 120          # звонок шёл две минуты назад
+    texts = {
+        1: "Did you push the fix to staging?",
+        2: "Did you push the fix to staging?",
+        3: "Did you push the fix to staging? Yes, an hour ago.",
+        4: "Let me check the dashboard.",
+        5: "Did you push the fix to staging? No.",
+    }
+    Me, Them = speaker(me), speaker(them)
+
+    # --- 1. Порядок в очереди: оригинал, потом эхо ----------------------
+    with tempfile.TemporaryDirectory() as folder:
+        worker, writer = _echo_worker(folder, texts, _FakeProducer(settled=time.time()))
+        worker.q.put(_scripted_utt(them, 1, base + 0.21, 2.55))
+        worker.q.put(_scripted_utt(me, 2, base + 0.00, 2.85))
+        worker.stop_event.set()
+        _quiet(worker.run)
+        shown = _shown(worker)
+        saved = _saved(writer.finalize())
+        check("эхо после оригинала — ни в окне, ни в файле",
+              shown == [(them, texts[1])] and saved == [f"**{Them}** {texts[1]}"],
+              f"окно {shown}, файл {saved}")
+
+    # --- 2. Эхо распознано раньше оригинала -----------------------------
+    # Микрофон закрыл фразу первым: в очереди эхо стоит ПЕРЕД оригиналом.
+    # Строка «Я» ждёт, потому что фраза собеседника ещё в очереди.
+    with tempfile.TemporaryDirectory() as folder:
+        worker, writer = _echo_worker(folder, texts, _FakeProducer(settled=time.time()))
+        worker.q.put(_scripted_utt(me, 2, base + 0.00, 2.85))
+        worker.q.put(_scripted_utt(them, 1, base + 0.21, 2.55))
+        worker.stop_event.set()
+        _quiet(worker.run)
+        shown = _shown(worker)
+        saved = _saved(writer.finalize())
+        check("эхо раньше оригинала (он ещё в очереди) — тоже убрано",
+              shown == [(them, texts[1])] and saved == [f"**{Them}** {texts[1]}"],
+              f"окно {shown}, файл {saved}")
+
+    # --- 3. Когда строка «Я» выходит сразу, а когда ждёт -----------------
+    # Каждый случай — на своём потоке: «докуда рассчитался собеседник»
+    # только растёт, и назад его двигать было бы неправдой.
+    mine = Line(base + 10.0, me, texts[4], base + 12.0)
+    with tempfile.TemporaryDirectory() as folder:
+        producer = _FakeProducer(settled=time.time())
+        worker, writer = _echo_worker(folder, texts, producer)
+        worker._publish(mine)
+        check("собеседник молчит — своя строка выходит сразу, без ожидания",
+              _shown(worker) == [(me, texts[4])] and worker.echo.held == 0
+              and producer.asked == [them],
+              f"спрошен канал {producer.asked}")
+        writer.finalize()
+
+    with tempfile.TemporaryDirectory() as folder:
+        producer = _FakeProducer(settled=base + 9.0)      # он говорит с 9-й секунды
+        worker, writer = _echo_worker(folder, texts, producer)
+        worker._publish(mine)
+        check("собеседник говорит одновременно — своя строка ждёт его фразу",
+              _shown(worker) == [] and worker.echo.held == 1
+              and worker.echo.hold_s == worker.cfg.echo_max_hold_s,
+              f"держится {worker.echo.held}, предел {worker.echo.hold_s} с")
+        worker._release_held()
+        check("пока его фраза не распознана — ждёт дальше", worker.echo.held == 1)
+        producer.settled = time.time()                   # договорил, распознано
+        worker._release_held()
+        check("договорил — строка вышла", _shown(worker) == [(me, texts[4])])
+        writer.finalize()
+
+    with tempfile.TemporaryDirectory() as folder:
+        producer = _FakeProducer(settled=time.time())     # сегментатор свободен
+        worker, writer = _echo_worker(folder, texts, producer)
+        worker.q.put(_scripted_utt(them, 1, base + 9.0, 2.0))
+        worker._publish(mine)
+        check("фраза собеседника ещё в очереди — ждёт, хоть сегментатор и свободен",
+              worker.echo.held == 1, "очередь распознавания тоже в счёт")
+        worker.q.get_nowait()
+        worker._release_held()
+        check("фразу забрали из очереди — строка вышла", _shown(worker) == [(me, texts[4])])
+        writer.finalize()
+
+    with tempfile.TemporaryDirectory() as folder:
+        worker, writer = _echo_worker(folder, texts, _FakeProducer(settled=None))
+        worker._publish(mine)
+        check("узнать не у кого — короткий предел echo_hold_s, а не страховочный",
+              worker.echo.hold_s == worker.cfg.echo_hold_s and worker.echo.held == 1)
+        worker.flush_held()
+        writer.finalize()
+
+    with tempfile.TemporaryDirectory() as folder:
+        worker, writer = _echo_worker(folder, texts, None)
+        worker._publish(mine)
+        check("без наблюдателя захвата — тоже короткий предел",
+              worker.echo.hold_s == worker.cfg.echo_hold_s and worker.echo.held == 1)
+        worker.flush_held()
+        check("flush_held() отдаёт её в окно", _shown(worker) == [(me, texts[4])])
+        writer.finalize()
+
+    # --- 4. Остановка: придержанное — до finalize() -----------------------
+    # Собеседник «всё ещё говорит» (его сегментатор застрял на начале
+    # звонка), поэтому ни одна строка «Я» не выходит до самой остановки.
+    with tempfile.TemporaryDirectory() as folder:
+        worker, writer = _echo_worker(folder, texts, _FakeProducer(settled=base - 1.0))
+        worker.q.put(_scripted_utt(them, 1, base + 0.2, 2.6))
+        worker.q.put(_scripted_utt(me, 2, base + 0.0, 3.4))      # эхо
+        worker.q.put(_scripted_utt(me, 3, base + 0.0, 4.4))      # эхо + ответ
+        worker.q.put(_scripted_utt(me, 4, base + 10.0, 2.0))     # своя речь
+        worker.stop_event.set()
+        _quiet(worker.run)
+        shown = _shown(worker)
+        saved = _saved(writer.finalize())
+        check("остановка: придержанное решено и записано до finalize()",
+              saved == [f"**{Them}** {texts[1]}", f"**{Me}** Yes, an hour ago.",
+                        f"**{Me}** {texts[4]}"],
+              f"файл {saved}")
+        check("остановка: в окно ушло то же самое",
+              shown == [(them, texts[1]), (me, "Yes, an hour ago."), (me, texts[4])],
+              f"окно {shown}")
+        check("после остановки ничего не придержано", worker.echo.held == 0)
+
+    # --- 5. Поток не уложился в таймаут остановки ------------------------
+    # Распознавание медленное, захват «ещё жив» — поток не закончит сам.
+    # finish() обязан отпустить придержанное из главного потока.
+    with tempfile.TemporaryDirectory() as folder:
+        producer = _FakeProducer(settled=base - 1.0, alive=True)
+        worker, writer = _echo_worker(folder, texts, producer, delay=0.05)
+        worker.q.put(_scripted_utt(them, 1, base + 0.2, 2.6))
+        worker.q.put(_scripted_utt(me, 5, base + 0.0, 3.4))
+        worker.q.put(_scripted_utt(me, 4, base + 10.0, 2.0))
+        worker.stop_event.set()
+        _quiet(worker.start)
+        _wait_until(lambda: worker.echo.held == 2 and worker.q.empty())
+        held_before = worker.echo.held
+        worker.finish(timeout=0.2)
+        still_running = worker.is_alive()
+        saved = _saved(writer.finalize())
+        check("finish(): поток ещё работает, а придержанное уже в файле",
+              held_before == 2 and still_running
+              and saved == [f"**{Them}** {texts[1]}", f"**{Me}** No.", f"**{Me}** {texts[4]}"],
+              f"держалось {held_before}, поток жив: {still_running}, файл {saved}")
+
+        late = Line(base + 50.0, me, texts[4], base + 51.0)
+        worker._publish(late)
+        check("после finish() новая строка идёт мимо фильтра, а не застревает",
+              worker.echo.held == 0)
+        producer.alive = False
+        worker.join(timeout=5)
+        check("поток после этого закончился штатно", not worker.is_alive())
+
+    # --- 6. Собеседника оборвало посреди фразы ---------------------------
+    # Настоящий сегментатор канала «Собеседник» за наблюдателя захвата.
+    # Звонилка зависла: пакетов больше нет. Своя строка («Алло, не слышу»)
+    # не должна ждать страховочные 30 секунд, а оборванная фраза
+    # собеседника — возвращения звука.
+    from callcribe.vad import VadSegmenter
+
+    class _LiveProducer:
+        def __init__(self, segmenter) -> None:
+            self.segmenter = segmenter
+
+        def is_alive(self) -> bool:
+            return self.segmenter.is_alive()
+
+        def settled_until(self, label: str) -> float:
+            return self.segmenter.settled_until() if label == them else time.time()
+
+    # Текст один на любую фразу: у настоящего сегментатора в звуке нет
+    # метки, по которой _ScriptedModel выбирает строку.
+    cut_text = collections.defaultdict(lambda: "So the deploy is blocked because the")
+    with tempfile.TemporaryDirectory() as folder:
+        cfg = Config()
+        sr = cfg.sample_rate_target
+        size = int(sr * cfg.read_ms / 1000)
+        worker, writer = _echo_worker(folder, cut_text, None)
+        capture = _FakeCapture(them)
+        seg_stop = threading.Event()
+        segmenter = VadSegmenter(capture, cfg, worker.q, seg_stop, threading.Event())
+        worker.producer = _LiveProducer(segmenter)
+        segmenter.start()
+        _quiet(worker.start)
+        worker.ready.wait(timeout=3)
+
+        cut_at = time.time()
+        speech = chirp(1.5, sr)
+        for offset in range(0, len(speech), size):
+            block = speech[offset: offset + size]
+            capture.out_queue.put((cut_at - 1.5 + (offset + len(block)) / sr, block))
+        time.sleep(0.3)
+        hello = Line(cut_at + 0.3, me, "Hello? I can't hear you.", cut_at + 1.2)
+        worker._publish(hello)
+        held_at_first = worker.echo.held
+        seen: list[tuple[str, str]] = []
+
+        def mine_shown() -> bool:
+            seen.extend(_shown(worker))
+            return (me, hello.text) in seen
+
+        shown = _wait_until(mine_shown, timeout=6.0)
+        waited = time.time() - cut_at
+        check("звонилка зависла посреди фразы — своя строка не ждёт 30 секунд",
+              held_at_first == 1 and shown,
+              f"вышла через {waited:.1f} с после обрыва" if shown
+              else f"не вышла за {waited:.1f} с — ждёт страховочного предела")
+        check("оборванная фраза собеседника распознана, не дожидаясь звука",
+              (them, cut_text[0]) in seen, f"окно {seen}")
+
+        seg_stop.set()
+        segmenter.join(timeout=3)
+        worker.stop_event.set()
+        worker.join(timeout=5)
+        writer.finalize()
+
+    # --- 7. Без фильтра — как раньше --------------------------------------
+    with tempfile.TemporaryDirectory() as folder:
+        worker, writer = _echo_worker(folder, texts, _FakeProducer(settled=time.time()),
+                                      echo_filter=False)
+        worker.q.put(_scripted_utt(them, 1, base + 0.21, 2.55))
+        worker.q.put(_scripted_utt(me, 2, base + 0.00, 2.85))
+        worker.stop_event.set()
+        _quiet(worker.run)
+        saved = _saved(writer.finalize())
+        check("echo_filter=False — обе строки, как до фильтра", len(saved) == 2, f"файл {saved}")
+
+
+def _feed_live(capture, signal: np.ndarray, cfg: Config, pause_at: float | None = None,
+               pause_s: float = 0.0) -> float:
+    """Скармливать звук в реальном времени, как поток захвата: блок раз в
+    read_ms, метка — момент отдачи. Возвращает время начала звука."""
+    sr = cfg.sample_rate_target
+    size = int(sr * cfg.read_ms / 1000)
+    started = time.time()
+    for offset in range(0, len(signal), size):
+        block = signal[offset: offset + size]
+        if pause_at is not None and offset / sr >= pause_at:
+            time.sleep(pause_s)
+            pause_at = None
+        time.sleep(len(block) / sr)
+        capture.out_queue.put((time.time(), block))
+    return started
+
+
+def _check_packet_gap(cfg: Config) -> None:
+    """Собеседника оборвало посреди фразы: звонилка зависла, и loopback
+    молчащего вывода не отдаёт больше НИ ОДНОГО пакета.
+
+    Тишины, по которой фраза заканчивается, сегментатор в этом случае не
+    увидит никогда: фраза осталась бы открытой до возвращения звука — не
+    распознана, а «докуда рассчитался собеседник» застрял бы на её начале,
+    и фильтр эха держал бы строки «Я» до страховочного предела.
+    """
+    from callcribe.vad import VadSegmenter
+
+    sr = cfg.sample_rate_target
+    size = int(sr * cfg.read_ms / 1000)
+    margin = (cfg.preroll_ms + cfg.read_ms + cfg.frame_ms) / 1000 + 0.1
+    gap = cfg.packet_gap_end_ms / 1000
+
+    capture = _FakeCapture("them")
+    out_q: "queue.Queue[Utterance]" = queue.Queue()
+    stop, pause = threading.Event(), threading.Event()
+    segmenter = VadSegmenter(capture, cfg, out_q, stop, pause)
+    segmenter.start()
+
+    cut_at = time.time()
+    speech = chirp(1.5, sr)
+    for offset in range(0, len(speech), size):           # речь — и обрыв
+        block = speech[offset: offset + size]
+        capture.out_queue.put((cut_at - 1.5 + (offset + len(block)) / sr, block))
+    closed = _wait_until(lambda: out_q.qsize() == 1, timeout=gap + 2.0)
+    waited = time.time() - cut_at
+    check("собеседника оборвало, пакетов больше нет — фраза закрыта сама",
+          closed and not segmenter.triggered and waited < gap + 1.0,
+          f"через {waited:.1f} с после последнего пакета (предел packet_gap_end_ms "
+          f"{cfg.packet_gap_end_ms} мс)" if closed else "фраза так и висит открытой")
+    cut = out_q.get_nowait() if closed else None
+    check("оборванная фраза ушла целиком, с верным началом",
+          cut is not None and abs(cut.duration - 1.5) < 0.35 and abs(cut.ts - (cut_at - 1.5)) < 0.35,
+          f"{cut.duration:.2f} с с {cut.ts - cut_at:+.2f} с" if cut else "")
+    _wait_until(lambda: segmenter._waiting)
+    lag = time.time() - segmenter.settled_until()
+    check("после обрыва канал снова «сейчас» — строки «Я» не ждут",
+          abs(lag - margin) < 0.1, f"минус {lag:.2f} с")
+
+    # Звук вернулся: новая фраза — со своим временем, без хвоста старой.
+    resumed = time.time()
+    _feed_live(capture, np.concatenate([chirp(1.0, sr, 200.0, 260.0),
+                                        np.zeros(int(1.0 * sr), np.float32)]), cfg)
+    _wait_until(lambda: out_q.qsize() == 1)
+    after = out_q.get_nowait() if not out_q.empty() else None
+    check("звук вернулся — новая фраза со своим временем",
+          after is not None and abs(after.ts - resumed) < 0.4,
+          f"начало {after.ts - resumed:+.2f} с от возврата звука" if after else "фразы нет")
+
+    # Обратная сторона: пакеты идут вживую, с заминкой доставки в 400 мс, —
+    # фраза не рвётся. Порог — про пропавший звук, а не про дрожание.
+    jitter = chirp(2.5, sr, 110.0, 170.0)
+    _feed_live(capture, jitter, cfg, pause_at=1.0, pause_s=0.4)
+    time.sleep(0.2)
+    check("живой поток с заминкой в 400 мс — фраза не разорвана",
+          out_q.empty() and segmenter.triggered,
+          f"фраз в очереди: {out_q.qsize()}, фраза идёт: {segmenter.triggered}")
+    stop.set()
+    segmenter.join(timeout=3)
+
+
+def test_settled() -> None:
+    """Докуда канал «рассчитался»: то, на чём фильтр эха решает, ждать ли."""
+    section("Докуда распознан собеседник")
+    from callcribe.capture import CaptureSupervisor
+    from callcribe.status import Notifier
+    from callcribe.vad import VadSegmenter
+
+    cfg = Config(vad_aggressiveness=0)
+    sr = cfg.sample_rate_target
+    margin = (cfg.preroll_ms + cfg.read_ms + cfg.frame_ms) / 1000 + 0.1
+
+    capture = _FakeCapture("them")
+    out_q: "queue.Queue[Utterance]" = queue.Queue()
+    stop, pause = threading.Event(), threading.Event()
+    segmenter = VadSegmenter(capture, cfg, out_q, stop, pause)
+    lag = time.time() - segmenter.settled_until()
+    check("сегментатор не запущен — ждать от него нечего",
+          abs(lag - margin) < 0.05, f"«сейчас» минус {lag:.2f} с")
+
+    segmenter.start()
+    time.sleep(0.1)
+    lag = time.time() - segmenter.settled_until()
+    check("ждёт звука и ничего не копит — «сейчас» минус запас",
+          abs(lag - margin) < 0.05,
+          f"минус {lag:.2f} с — так молчащий loopback, не отдающий пакетов, не держит строки")
+
+    t0 = time.time() - 10.0
+    speech = np.concatenate([np.zeros(int(0.5 * sr), np.float32), chirp(1.5, sr)])
+    size = int(sr * cfg.read_ms / 1000)
+    for offset in range(0, len(speech), size):
+        block = speech[offset: offset + size]
+        capture.out_queue.put((t0 + (offset + len(block)) / sr, block))
+    _wait_until(lambda: capture.out_queue.empty() and segmenter._waiting)
+    mark = segmenter.settled_until()
+    check("фраза идёт — её начало, сколько бы времени ни прошло",
+          segmenter.triggered and abs(mark - (t0 + 0.5)) < 0.35 and out_q.empty(),
+          f"начало фразы +{mark - t0:.2f} с (речь с +0.50 с), в очереди пусто")
+
+    silence = np.zeros(int(1.0 * sr), np.float32)
+    t1 = t0 + len(speech) / sr
+    for offset in range(0, len(silence), size):
+        block = silence[offset: offset + size]
+        capture.out_queue.put((t1 + (offset + len(block)) / sr, block))
+    _wait_until(lambda: not out_q.empty() and capture.out_queue.empty() and segmenter._waiting)
+    lag = time.time() - segmenter.settled_until()
+    check("фраза ушла в очередь — канал снова «сейчас»",
+          out_q.qsize() == 1 and abs(lag - margin) < 0.05, f"в очереди {out_q.qsize()}")
+    stop.set()
+    segmenter.join(timeout=3)
+    _check_packet_gap(cfg)
+    warned = [w for w in Config(packet_gap_end_ms=150).validate() if "packet_gap_end_ms" in w]
+    check("validate() предупреждает о слишком малом packet_gap_end_ms",
+          len(warned) == 1 and not [w for w in Config().validate() if "packet_gap" in w],
+          warned[0] if warned else "молчит")
+
+    # Наблюдатель захвата: самое раннее по всем устройствам канала.
+    class _Marked(_StubSegmenter):
+        def settled_until(self) -> float:
+            return self.capture.device["mark"]
+
+    def supervisor(make_segmenter):
+        return CaptureSupervisor(
+            cfg, queue.Queue(), threading.Event(), threading.Event(), Notifier(),
+            make_capture=_StubCapture, make_segmenter=make_segmenter,
+            enumerate_devices=lambda: (None, []), signature=lambda: None,
+        )
+
+    sup = supervisor(_Marked)
+    check("нет захвата — ждать от собеседника нечего",
+          abs(sup.settled_until("them") - time.time()) < 0.05)
+    sup._set_generation(sup._open(
+        {"name": "Mic", "index": 1, "mark": 5.0},
+        [{"name": "Speakers", "index": 2, "mark": 100.0},
+         {"name": "HDMI", "index": 3, "mark": 40.0}],
+    ))
+    check("несколько выводов — берётся самый отставший", sup.settled_until("them") == 40.0,
+          f"{sup.settled_until('them')}")
+    check("микрофон в счёт собеседника не идёт", sup.settled_until("me") == 5.0)
+    sup._generation.stop.set()
+    sup_none = supervisor(_StubSegmenter)
+    sup_none._set_generation(sup_none._open(None, [{"name": "Speakers", "index": 2}]))
+    check("сегментатор не умеет сказать — None, фильтр обходится пределом",
+          sup_none.settled_until("them") is None)
+    check("канала нет вовсе (нет микрофона) — ждать нечего",
+          abs(sup_none.settled_until("me") - time.time()) < 0.05)
+    sup_none._generation.stop.set()
 
 
 class _FakeOutputs:
@@ -2453,6 +3345,9 @@ def main() -> int:
     test_compute()
     test_vad()
     test_duplicates()
+    test_echo()
+    test_settled()
+    test_echo_worker()
     test_outputs()
     test_devices()
     test_dual_capture()

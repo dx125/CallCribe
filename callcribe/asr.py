@@ -15,11 +15,13 @@ CTranslate2 не потокобезопасна, и обращение к ней
 from __future__ import annotations
 
 import gc
+import logging
 import queue
 import threading
 import time
 
 from . import diagnostics, filters
+from .capture import LOOPBACK_LABEL
 from .config import (
     KNOWN_LANGUAGES,
     Config,
@@ -34,11 +36,14 @@ from .cuda import (
     prepare_cuda_dll_path,
     supported_compute_types,
 )
+from .echo import EchoFilter
 from .i18n import t
 from .models import Line, Utterance
 from .settings import is_builtin_model, model_display
 from .status import Notifier
 from .transcript import TranscriptWriter
+
+_LOG = logging.getLogger("callcribe")
 
 # Глубина очереди, после которой имеет смысл сказать пользователю,
 # что распознавание отстаёт от разговора.
@@ -103,8 +108,17 @@ class TranscriberWorker(threading.Thread):
         self.model = None
         self._auto_fix_reported = False
         # Поток, который кладёт фразы в очередь (наблюдатель захвата). При
-        # остановке распознавание ждёт его, см. run().
+        # остановке распознавание ждёт его, см. run(). Он же говорит, докуда
+        # собеседник уже «рассчитался», — это нужно фильтру эха.
         self.producer: threading.Thread | None = None
+
+        # Эхо колонок в микрофоне (echo.py). Строки «Я» фильтр придерживает,
+        # пока не распознано всё, что собеседник сказал одновременно с ними.
+        # Замок — потому что при остановке придержанное отпускает и главный
+        # поток (finish()), если этот не успел закончить сам.
+        self.echo = EchoFilter(cfg)
+        self._echo_lock = threading.Lock()
+        self._echo_closed = False
 
     # ------------------------------------------------------------------
 
@@ -436,6 +450,11 @@ class TranscriberWorker(threading.Thread):
         lag_reported = False
 
         while True:
+            # Придержанные фильтром эха строки «Я» — на каждом круге: и после
+            # фразы, и на пустой очереди (раз в полсекунды). Собеседник мог
+            # за это время замолчать, и ждать больше нечего.
+            self._release_held()
+
             # Заявку на смену модели забираем ПЕРЕД взятием фразы: иначе
             # переключение ждало бы конца текущей — а её как раз и хотят
             # разобрать уже новой моделью.
@@ -474,11 +493,8 @@ class TranscriberWorker(threading.Thread):
             if not text:
                 continue
 
-            line = Line(utt.ts, utt.label, text)
-            # Сначала на диск, потом в окно: если что-то упадёт при отрисовке,
-            # расшифровка всё равно уже сохранена.
-            self.writer.append(line)
-            self.gui_queue.put(line)
+            line = Line(utt.ts, utt.label, text, utt.ts + utt.duration)
+            self._publish(line)
 
             elapsed = time.monotonic() - started
             if elapsed > utt.duration:
@@ -487,6 +503,95 @@ class TranscriberWorker(threading.Thread):
                     duration=utt.duration, elapsed=elapsed,
                 ))
 
+        # Очередь пуста, захват закрыт: всё придержанное — на диск, пока
+        # writer ещё открыт (finalize() вызывают после нашего join).
+        self.flush_held()
+
+    # ------------------------------------------------------------------
+    # эхо
+    # ------------------------------------------------------------------
+
+    def _them_settled(self) -> float | None:
+        """Раньше какого момента от собеседника больше ничего не придёт.
+
+        Складывается из двух мест, где его фраза может быть сейчас: ещё в
+        сегментаторе (наблюдатель захвата) или уже в очереди. Фраза, которую
+        распознаёт этот поток, в расчёт не входит: сюда он приходит только
+        между фразами. Порядок чтения важен — сначала сегментаторы, потом
+        очередь: фраза, переезжающая из первого во второе, так будет видна
+        хотя бы в одном месте. None — узнать не у кого.
+        """
+        settled = getattr(self.producer, "settled_until", None)
+        if settled is None:
+            return None
+        mark = settled(LOOPBACK_LABEL)
+        if mark is None:
+            return None
+        with self.q.mutex:
+            pending = [utt.ts for utt in self.q.queue if utt.label == LOOPBACK_LABEL]
+        return min([mark, *pending])
+
+    def _emit(self, lines: list[Line]) -> None:
+        for line in lines:
+            # Сначала на диск, потом в окно: если что-то упадёт при
+            # отрисовке, расшифровка всё равно уже сохранена.
+            self.writer.append(line)
+            self.gui_queue.put(line)
+
+    def _publish(self, line: Line) -> None:
+        """Распознанная строка — через фильтр эха на диск и в окно."""
+        with self._echo_lock:
+            if self._echo_closed:
+                self._emit([line])
+                return
+            mark = self._them_settled()
+            # Знаем, докуда распознан собеседник, — ждём ровно до этого, а
+            # предел остаётся страховкой. Не знаем — короткий предел.
+            self.echo.hold_s = (
+                self.cfg.echo_max_hold_s if mark is not None else self.cfg.echo_hold_s
+            )
+            out = self.echo.push(line)
+            if mark is not None:
+                out += self.echo.advance(mark)
+            self._emit(out)
+
+    def _release_held(self) -> None:
+        with self._echo_lock:
+            if self._echo_closed or not self.echo.held:
+                return
+            mark = self._them_settled()
+            out = self.echo.advance(mark) if mark is not None else []
+            out += self.echo.poll()
+            self._emit(out)
+
+    def flush_held(self) -> None:
+        """Решить судьбу всего придержанного и отдать на диск и в окно.
+
+        Зовётся при остановке — самим потоком в конце run() или главным из
+        finish(), если поток не уложился. После этого фильтр закрыт: строка,
+        распознанная позже, идёт мимо него, а не застревает навсегда.
+        """
+        with self._echo_lock:
+            if self._echo_closed:
+                return
+            self._echo_closed = True
+            self._emit(self.echo.flush())
+            if self.echo.dropped or self.echo.trimmed:
+                _LOG.info(
+                    "echo filter: %d line(s) dropped, %d trimmed",
+                    self.echo.dropped, self.echo.trimmed,
+                )
+
+    def finish(self, timeout: float) -> None:
+        """Остановка со стороны главного потока: дождаться потока и в любом
+        случае отпустить придержанное — ДО writer.finalize().
+
+        Поток, закончивший штатно, отпускает всё сам. Не уложился в
+        таймаут (очередь длинная, CPU медленный) — придержанное отпускаем
+        отсюда: строки «Я», уже распознанные, терять нельзя.
+        """
+        self.join(timeout=max(0.0, timeout))
+        self.flush_held()
     def _apply_pending_model(self) -> None:
         if self.model_setting.pending() is None:
             return
